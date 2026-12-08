@@ -108,11 +108,11 @@ function formatDuration(ms) {
     return `${seconds} giây`;
 }
 
-// Load State
-(async () => {
+// Load State (tracked via stateReady so listeners never read uninitialized state)
+const stateReady = (async () => {
     try {
         const result = await storageLocal.get(['bgState', 'variables']); // Load both
-        if (result.bgState) bgState = result.bgState;
+        if (result.bgState) bgState = { ...defaultState, ...result.bgState };
         if (result.variables) bgState.variables = result.variables;
     } catch (e) { }
 })();
@@ -270,15 +270,29 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 });
 
 // Cleanup on extension restart/update
-chrome.runtime.onStartup.addListener(() => {
+chrome.runtime.onStartup.addListener(async () => {
     injectedTabs.clear();
     applyUiMode();
-    console.log('[Background] Extension started, cleared injectedTabs');
+    await stateReady;
+    if (bgState.status !== "IDLE") {
+        const preservedVars = bgState.variables || {};
+        bgState = { ...defaultState, variables: preservedVars };
+        markDirty();
+        await saveAndBroadcast(true);
+    }
+    console.log('[Background] Extension started, cleared injectedTabs and reset stale run state');
 });
 
-chrome.runtime.onInstalled.addListener(() => {
+chrome.runtime.onInstalled.addListener(async () => {
     injectedTabs.clear();
     applyUiMode();
+    await stateReady;
+    if (bgState.status !== "IDLE") {
+        const preservedVars = bgState.variables || {};
+        bgState = { ...defaultState, variables: preservedVars };
+        markDirty();
+        await saveAndBroadcast(true);
+    }
     console.log('[Background] Extension installed/updated, cleared injectedTabs');
 });
 
@@ -314,12 +328,14 @@ setInterval(() => {
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     (async () => {
         try {
+            await stateReady;
             if (request.action === "get_state") { sendResponse({ state: bgState }); return; }
             if (request.action === "GET_STATUS") { sendResponse(bgState); return; }
 
             if (request.action === "START_BATCH") {
                 bgState = {
                     ...defaultState,
+                    variables: bgState.variables || {},
                     status: "RUNNING",
                     queue: request.queue,
                     total: request.queue.length,
@@ -329,7 +345,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     startTime: Date.now(),
                     logs: `🚀 Bắt đầu: ${getCurrentRowInfo()}...`
                 };
-                await saveAndBroadcast();
+                markDirty();
+                await saveAndBroadcast(true);
                 runNextItem();
                 sendResponse({ success: true });
                 return;
@@ -339,7 +356,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 bgState.status = "PAUSED"; bgState.pausedBySheet = false;
                 bgState.logs = "⏸️ Đã bấm Tạm dừng.";
                 markDirty();
-                await saveAndBroadcast();
+                await saveAndBroadcast(true);
                 sendResponse({ success: true });
                 return;
             }
@@ -354,19 +371,23 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                         markDirty();
                         // If we were paused during nav, reset flag just in case
                         bgState.expectingNavigation = false;
-                        await saveAndBroadcast();
+                        await saveAndBroadcast(true);
 
                         if (bgState.pausedBySheet) {
                             try {
                                 await Utils.sendMessageWithRetry(bgState.targetTabId, { action: "UNPAUSE" });
                             } catch (err) {
-                                bgState.status = "PAUSED"; bgState.logs = "⚠️ Mất kết nối Tab."; await saveAndBroadcast();
+                                bgState.status = "PAUSED"; bgState.logs = "⚠️ Mất kết nối Tab.";
+                                markDirty();
+                                await saveAndBroadcast(true);
                             }
                         } else {
                             runNextItem();
                         }
                     } catch (e) {
-                        bgState.logs = "❌ Tab không tồn tại."; await saveAndBroadcast();
+                        bgState.logs = "❌ Tab không tồn tại.";
+                        markDirty();
+                        await saveAndBroadcast(true);
                     }
                 }
                 sendResponse({ success: true });
@@ -381,13 +402,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 }
 
                 // Auto-cleanup old variables
-                const varKeys = Object.keys(bgState.variables || {});
-                if (varKeys.length > 100) {
-                    bgState.variables = {};
+                let preservedVars = bgState.variables || {};
+                if (Object.keys(preservedVars).length > 100) {
+                    preservedVars = {};
                 }
 
-                bgState = { ...defaultState, logs: "🛑 Đã DỪNG." };
-                await saveAndBroadcast();
+                bgState = { ...defaultState, variables: preservedVars, logs: "🛑 Đã DỪNG." };
+                markDirty();
+                await saveAndBroadcast(true);
                 sendResponse({ success: true });
                 return;
             }
@@ -399,6 +421,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     // Mark current item as done because the script will die
                     bgState.currentIndex++;
                     bgState.logs = `🔄 Đang chuyển hướng...`;
+                    markDirty();
 
                     // THÊM: Timeout safety net
                     if (bgState.navigationTimeoutId) clearTimeout(bgState.navigationTimeoutId);
@@ -412,7 +435,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                             bgState.status = "PAUSED";
                             bgState.logs = "❌ Navigation timeout. Vui lòng kiểm tra lại.";
                             markDirty();
-                            saveAndBroadcast();
+                            saveAndBroadcast(true);
                         }
                     }, navigationTimeout);
 
@@ -427,7 +450,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                         const start = bgState.startTime || Date.now();
                         const duration = Math.max(0, Date.now() - start);
                         bgState.logs = `🎉 Xong ${bgState.total} dòng (${formatDuration(duration)})`;
-                        await saveAndBroadcast();
+                        markDirty();
+                        await saveAndBroadcast(true);
                     }
                 }
                 sendResponse({ success: true });
@@ -437,7 +461,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             if (request.action === "PAUSE_TRIGGERED") {
                 bgState.status = "PAUSED"; bgState.pausedBySheet = true;
                 bgState.logs = `⏸️ Tạm dừng theo lệnh tại: ${getCurrentRowInfo()}`;
-                await saveAndBroadcast();
+                markDirty();
+                await saveAndBroadcast(true);
                 sendResponse({ success: true });
                 return;
             }
@@ -445,7 +470,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             if (request.action === "XPATH_ERROR") {
                 bgState.status = "PAUSED";
                 bgState.logs = `❌ Lỗi XPath: "${request.xpath}"`;
-                await saveAndBroadcast();
+                markDirty();
+                await saveAndBroadcast(true);
                 sendResponse({ success: true });
                 return;
             }
@@ -454,13 +480,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 if (bgState.status === "RUNNING") {
                     const info = getCurrentRowInfo();
                     bgState.currentIndex++; bgState.pausedBySheet = false;
+                    markDirty();
 
                     if (bgState.currentIndex >= bgState.total) {
                         bgState.status = "IDLE";
                         const start = bgState.startTime || Date.now();
                         const duration = Math.max(0, Date.now() - start);
                         bgState.logs = `🎉 Xong ${bgState.total} dòng (${formatDuration(duration)})`;
-                        await saveAndBroadcast();
+                        await saveAndBroadcast(true);
                     } else {
                         bgState.logs = `✅ Xong [${info}]. Chờ 1s...`;
                         await saveAndBroadcast();
@@ -621,7 +648,8 @@ async function runNextItem(retryCount = 0) {
             injectedTabs.delete(bgState.targetTabId);
             bgState.status = "PAUSED";
             bgState.logs = "❌ Mất kết nối. Vui lòng F5 trang web.";
-            await saveAndBroadcast();
+            markDirty();
+            await saveAndBroadcast(true);
         }
     });
     await queueLock;
